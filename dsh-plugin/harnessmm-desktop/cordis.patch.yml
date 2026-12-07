@@ -20,6 +20,15 @@
           maximum_fast_steps: 8
           maximum_public_bytes: 65536
           admission_threshold_tokens: 1024
+        # Conditional access. When enabled, the action-graph dialect is injected
+        # only after the runtime gate flips active for a session, so simple
+        # tasks never pay the per-turn section tax. Set enabled: false to fall
+        # back to the original always-on section behaviour.
+        gate:
+          enabled: true
+          threshold: 0.5
+          timeoutMs: 2500
+          stateMaxChars: 1400
         selector:
           enabled: true
           provider: ''

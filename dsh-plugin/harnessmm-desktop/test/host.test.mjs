@@ -316,6 +316,8 @@ test('the dispatch guard accepts the authored call and rejects a tampered one', 
   const status = host.tools.get('harnessmm_status');
   assert.deepEqual(await status.execute({}, { agent }), {
     enabled: true,
+    gate_enabled: false,
+    gate_active: false,
     banks_authored: 1,
     substitutions_issued: 1,
     substitutions_certified: 0,
@@ -324,6 +326,8 @@ test('the dispatch guard accepts the authored call and rejects a tampered one', 
   });
   assert.deepEqual(await status.execute({}, { agent: { id: 'another-session' } }), {
     enabled: true,
+    gate_enabled: false,
+    gate_active: false,
     banks_authored: 0,
     substitutions_issued: 0,
     substitutions_certified: 0,

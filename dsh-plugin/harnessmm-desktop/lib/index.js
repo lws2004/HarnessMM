@@ -22,6 +22,8 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import z from '@deepseek-ai/schemastery';
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { decideGate, stateFromMessages } from './gate.mjs';
 import {
   BankContractError,
   LABELS,
@@ -93,6 +95,19 @@ export const Config = z.object({
     maximum_fast_steps: intField(8, 1, 16),
     maximum_public_bytes: intField(65536, 1024, 65536),
     admission_threshold_tokens: intField(1024, 0, 65536),
+  }).default({}),
+  gate: z.object({
+    // Conditional access: when enabled, the action-graph dialect is injected
+    // per session only while the runtime gate verdict is active, instead of
+    // every turn via the static section. Simple tasks never pay the dialect tax.
+    enabled: live(z.boolean().default(false)),
+    threshold: live(z.number().default(0.5).min(0).max(1)),
+    timeoutMs: live(z.number().default(2500).min(100).max(20000)),
+    stateMaxChars: live(z.number().default(1400).min(200).max(8000)),
+    // Test/override hooks: point the verdict at a local fake endpoint with a
+    // fixed bearer key. In production both are absent → :10300 + keychain.
+    endpoint: live(z.string().default('')),
+    key: live(z.string().default('')),
   }).default({}),
   selector: z.object({
     enabled: live(z.boolean().default(true)),
@@ -227,9 +242,35 @@ function planText(policy, shellTools) {
  * Plugin
  * ------------------------------------------------------------------------- */
 
+function gateGroup(config) {
+  if (config && typeof config === 'object' && typeof config.get !== 'function' && 'gate' in config && typeof config.gate === 'object') {
+    return config.gate;
+  }
+  return {};
+}
+
+function resolveGateOf(config) {
+  const group = gateGroup(config);
+  return {
+    enabled: field(group, 'enabled', false) === true,
+    threshold: clampFloat(field(group, 'threshold', 0.5), 0, 1),
+    timeoutMs: clampInt(field(group, 'timeoutMs', 2500), 100, 20000),
+    stateMaxChars: clampInt(field(group, 'stateMaxChars', 1400), 200, 8000),
+    endpoint: field(group, 'endpoint', '') || undefined,
+    key: field(group, 'key', '') || undefined,
+  };
+}
+
+function clampFloat(value, min, max) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return min;
+  return Math.min(max, Math.max(min, number));
+}
+
 export function apply(ctx, config = {}) {
   const policyConfig = config?.policy ?? {};
   const selectorConfig = config?.selector ?? {};
+  const gate = resolveGateOf(config);
 
   const shellTools = shellToolsOf(config, ctx);
   const resolvePolicy = () => policyOf(policyConfig);
@@ -291,20 +332,30 @@ export function apply(ctx, config = {}) {
         type: 'object',
         properties: {
           enabled: { type: 'boolean' },
+          gate_enabled: { type: 'boolean' },
+          gate_active: { type: 'boolean' },
           ...Object.fromEntries(Object.keys(STATUS_COUNTERS).map(name => [name, { type: 'integer' }])),
         },
-        required: ['enabled', ...Object.keys(STATUS_COUNTERS)],
+        required: ['enabled', 'gate_enabled', 'gate_active', ...Object.keys(STATUS_COUNTERS)],
         additionalProperties: false,
       },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
-    execute: async (_args, exec) => ({
-      enabled: resolvePolicy().enabled,
-      ...(sessions.get(sessionIdOfExecution(exec))?.counters ?? STATUS_COUNTERS),
-    }),
+    execute: async (_args, exec) => {
+      const store = sessions.get(sessionIdOfExecution(exec));
+      return {
+        enabled: resolvePolicy().enabled,
+        gate_enabled: gate.enabled,
+        gate_active: store?.gateEverActive === true,
+        ...(store?.counters ?? STATUS_COUNTERS),
+      };
+    },
   });
 
-  if (read(config?.planSection, true) !== false) {
+  // Conditional mode injects the dialect through agent/pre-step instead, only
+  // while the runtime gate is active. Registering a static section here would
+  // charge every session — including trivial ones — the dialect tax.
+  if (read(config?.planSection, true) !== false && !gate.enabled) {
     ctx.systemPrompt.section({
       name: SECTION_NAME,
       order: 10300,
@@ -313,6 +364,36 @@ export function apply(ctx, config = {}) {
         const policy = resolvePolicy();
         return policy.enabled ? planText(policy, shellTools) : '';
       },
+    });
+  }
+
+  // ---- agent/pre-step: runtime self-recognition of the EDG need ----------
+  // Re-evaluated each step *until* it flips ON, so a task that unfolds from a
+  // single call into a repeated, locally-checkable workflow can arm EDG
+  // mid-session. After the flip we stop judging entirely: the dialect tax is
+  // already paid, and reverting mid-bank would strand undecided candidates —
+  // so every later verdict would be inert, making it an empty per-turn tax.
+  if (gate.enabled) {
+    ctx.on('agent/pre-step', async ({ agent }, next) => {
+      const decision = await next();
+      const sessionId = agent?.id ?? agent?.session?.id;
+      if (!sessionId) return decision;
+      const store = storeFor(sessionId);
+      if (store.gateEverActive === true) return decision;
+      const state = stateFromMessages(decision.messages, { maxChars: gate.stateMaxChars });
+      const verdict = await decideGate({ state, threshold: gate.threshold, timeoutMs: gate.timeoutMs, endpoint: gate.endpoint, key: gate.key });
+      record({ type: 'gate', session_id: String(sessionId), active: verdict.active, probability: verdict.probability, via: verdict.via, reason: verdict.reason ?? null });
+      if (!verdict.active) return decision;
+      store.gateEverActive = true;
+      if (read(config?.planSection, true) === false) return decision;
+      // Borrow the registered plan-mode notice source: the host folds it in
+      // history projection, so the dialect appears once, at activation, and
+      // does not accumulate in every later turn's context.
+      const notice = createUserMessage({
+        content: [{ type: 'text', text: planText(resolvePolicy(), shellTools) }],
+        source: { kind: 'plan-mode', form: 'notice', summary: 'HarnessMM action-graph dialect active.' },
+      });
+      return { ...decision, messages: [...decision.messages, notice] };
     });
   }
 
@@ -328,6 +409,9 @@ export function apply(ctx, config = {}) {
     const sessionId = sessionIdOf(options);
     if (!sessionId) return next();
     const store = storeFor(sessionId);
+    // Conditional mode: the boundary arms only after the runtime gate has
+    // flipped this session ON at least once.
+    if (gate.enabled && store.gateEverActive !== true) return next();
     return boundaryStream({
       ctx, options, next, sessionId, policy, selectorConfig, shellTools, store, record: recordFor(store),
     });
@@ -343,6 +427,7 @@ export function apply(ctx, config = {}) {
     const sessionId = sessionIdOfExecution(payload);
     if (!sessionId) return next();
     const store = storeFor(sessionId);
+    if (gate.enabled && store.gateEverActive !== true) return next();
     const turn = store.turn;
     // `tools/execute` carries no message history, so the accepted graph comes
     // from the turn the authoring step recorded, not from a fresh projection.
@@ -365,6 +450,7 @@ export function apply(ctx, config = {}) {
     const sessionId = sessionIdOfExecution(exec);
     if (!sessionId) return;
     const store = storeFor(sessionId);
+    if (gate.enabled && store.gateEverActive !== true) return;
     const turn = store.turn;
     if (!turn) return;
     // `tools/result` hands the frozen result as a second argument; the receipt

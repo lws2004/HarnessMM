@@ -125,6 +125,86 @@ substitution on byte size alone. History is also read leniently: a message that
 merely quotes a `<CHISEL_PLAN>` fragment (a document, a bug report) is not a
 declaration and never poisons later turns.
 
+## Conditional access (runtime gate)
+
+Always injecting the action-graph section charges every turn a fixed dialect tax
+(measured ~858 input tokens per request) — including trivial one-call turns that
+never produce a bank. On a real model, that tax is pure loss when the model
+answers `No CHISEL_PLAN needed for a single trivial call.`
+
+`gate.enabled: true` replaces the static section with a per-session runtime gate:
+
+1. Before each step, a cheap typed-decide `noul` verdict (`gate.threshold`,
+   default `0.5`) asks whether the task now has a predictable multi-step native
+   call sequence whose arguments can be fixed up front and whose results are
+   locally checkable.
+2. Only on the first active verdict is the dialect injected once, as a
+   `plan-mode` notice user message; later steps read that session's flag.
+3. Once active the session is sticky (a frozen bank never rolls back), and the
+   gate **stops being judged** — a verdict that can no longer flip is itself
+   wasted spend. Inactive sessions are re-judged every step, so a task that
+   grows complex mid-session can still turn the controller on.
+
+Verdicts are fail-closed: if the decide service is unreachable or returns an
+unparseable answer, the gate stays off and the stock loop runs. Measured
+separation at threshold 0.5: open research 0.08 / trivial 0.10 / build-test-fix
+0.19 (off); git-push flow 0.68 / plan-authored 0.75 / per-file lint 0.90 (on).
+A verdict costs ~1.1e-5 USD, cold ~1.1 s, warm (cached) 27–53 ms.
+
+The `gate.endpoint` / `gate.key` config fields are test overrides for pointing
+the verdict at a local fake endpoint; in production both stay empty and the
+plugin resolves the local decide service plus the master key from env/keychain.
+
+## Model Experience
+
+The controller is model-agnostic at the protocol level: any endpoint that can
+emit a `<CHISEL_PLAN>` block alongside a native tool call can author a bank. In
+practice the authoring model matters:
+
+- **Reasoning / thinking models** are the intended authors. They can volume-plan
+  a multi-step sequence and literalise every argument. The selector inherits the
+  boundary request's own reasoning level so a real thinking control reaches the
+  wire on endpoints that refuse non-thinking calls.
+- **Fast / non-thinking models** rarely author a useful bank. On a single trivial
+  call a real model answers that no plan is needed and pays the injection tax for
+  nothing — this is the exact failure the runtime gate above removes.
+- **Selector step**: a reasoning model spends hidden tokens before emitting the
+  one-character label, so the paper's one-token ceiling starves it. The selector
+  budget is clamped to 512 tokens independently of the author's estimate.
+
+#### KV Cache effect
+
+The saved cost is *not* mostly model compute — it is repeated prompt context.
+In the paper's HumanEval reproduction, 85.35k of the 96.28k tokens per task were
+replayed history; the controller cuts that by authoring the graph once and
+serving later steps from receipt-local guards, so the long transcript is never
+re-sent. Little of the win comes from skipping the model's own output tokens (a
+0.70k *increase* in the paper). Practically: the longer and more repetitive the
+session context, the larger the saving; on short single-turn tasks the gate
+correctly keeps the controller off. With a prefix-caching provider the effective
+saving shrinks because replayed history is billed cheaply already — in the
+paper, switching the baseline to a stronger model cut the measured reduction
+from 87.93% to 62.12%.
+
+## Known Limitations and Deferred Work
+
+- **Not a benchmark reproduction.** The paper's headline numbers need a pinned
+  SDK + model + protected evaluator partition; this plugin verifies the
+  mechanism (one native substitution, certificate chain, shell side effect) but
+  does not reproduce those scores.
+- **Semantic uncertainty defeats the graph.** Open-ended research, writing and
+  code exploration have step sequences that cannot be fixed up front; the gate
+  scores these low and leaves them on the stock loop by design.
+- **One-time dialect tax when it flips.** The gate itself is cheap, but the first
+  active turn still pays one injection. That cost only amortises over multiple
+  subsequent substituted steps.
+- **Decision service dependency in gate mode.** The runtime verdict calls the
+  local typed-decide service; when it is down the gate fails closed to the stock
+  loop (correct but unaccelerated).
+- **Deferred**: certificate-chain audit trail enrichment and an offline
+  validation-frozen optimiser for the dialect prompts (the paper's RSI idea)
+  are not implemented here.
+
 ## Verified on a real desktop host
 
 One live session, plan of a single candidate `A` whose root call had already
