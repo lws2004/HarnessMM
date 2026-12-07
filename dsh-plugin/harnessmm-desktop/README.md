@@ -77,25 +77,22 @@ Edit the row in the profile patch layer:
           admission_threshold_tokens: 1024 # paper default; see below
         selector:
           enabled: true
-          provider: ''                # '' = the boundary request's own route
-          model: ''                   # '' = the boundary request's own model
-          maxTokens: 1024             # reasoning models think before the label
-          timeoutMs: 20000
+          maxTokens: 1024             # admission bound only; no real generation call
+          timeoutMs: 2500             # HTTP budget for the decision-layer verdict
         shellTools: []                # [] = auto-detect bash/pwsh from the catalog
         planSection: true             # inject the CHISEL_PLAN authoring section
         receiptsFile: ''              # '' = <DSH_HOME or ~/.dsh>/harnessmm/receipts.jsonl
 ```
 
-An empty `selector.provider` / `selector.model` reuses the route the boundary
-request itself rides — the one route this host has just proven answerable. That
-default matters on gateways that only serve thinking requests: a call carrying no
-reasoning control at all is refused before the model ever reads the receipt
-(`400 ... "The value of the enable_thinking parameter is restricted to True."`).
-The selector therefore reuses the boundary request's own reasoning level (falling
-back to the model's greatest declared effort when the boundary carries none), so a
-real reasoning control reaches the wire. Setting `selector.enabled: false` never
-spends that call: a multi-candidate step goes straight back to the slow actor and
-the receipt records `selector-abstain` with `reason: "selector-disabled"`.
+The selector rides the local typed-decide `choice` service on `:10300` — the same
+verdict endpoint as the runtime gate. It is not a host model round trip: candidate
+letters become `options`, the frozen payload becomes `state`, and the selector
+prompt becomes `instructions`. There is no `provider`/`model` to configure and no
+reverse-delegation loop back into the session model. The verdict is fail-closed: a
+dead endpoint, timeout or unparseable answer yields `{ label: '?' }` and the slow
+actor keeps control. Setting `selector.enabled: false` never spends a verdict: a
+multi-candidate step goes straight back to the slow actor and the receipt records
+`selector-abstain` with `reason: "selector-disabled"`.
 
 The desktop host does not export `DSH_HOME`, so an empty `receiptsFile` falls back
 to `~/.dsh/harnessmm/receipts.jsonl` rather than silently disabling receipts. A

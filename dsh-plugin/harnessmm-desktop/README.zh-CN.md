@@ -55,21 +55,18 @@ thinking 块，所以这个注记会被接受，并在之后的历史里原样�
           admission_threshold_tokens: 1024 # 论文默认值，见下文
         selector:
           enabled: true
-          provider: ''                # '' = 复用边界请求自己的路由
-          model: ''                   # '' = 复用边界请求自己的模型
-          maxTokens: 1024             # 推理模型要先思考再给标签
-          timeoutMs: 20000
+          maxTokens: 1024             # 仅作准入上界计价，不再限制生成长度
+          timeoutMs: 2500             # 判定层裁决的 HTTP 预算
         shellTools: []                # [] = 从工具目录里自动识别 bash/pwsh
         planSection: true             # 注入 CHISEL_PLAN 声明段落
         receiptsFile: ''              # '' = <DSH_HOME 或 ~/.dsh>/harnessmm/receipts.jsonl
 ```
 
-`selector.provider` / `selector.model` 留空时，复用边界请求自己走的那条路由 —— 也就是
-这个宿主刚刚证明过能被回答的那条。这个默认值在「只服务 thinking 请求」的网关上很关键：
-完全不带推理控制的调用，会在模型读到 receipt 之前就被拒绝
-（`400 ... "The value of the enable_thinking parameter is restricted to True."`）。
-因此选择器会复用边界请求自己的推理档位（边界没带时退回到模型声明的最高档位），保证线上
-真的带上推理控制。把 `selector.enabled` 设为 `false` 则完全不花这次调用：多候选步骤
+选择器走本地判定层 `:10300` 的 `choice` 端点 —— 和运行时门控同一个裁决服务，
+不再是宿主模型往返。候选字母成为 `options`，冻结的 payload 成为 `state`，选择器
+提示词成为 `instructions`。没有 `provider`/`model` 需要配置，也没有反向委派回会话
+模型的回环。裁决是 fail-closed 的：端点不可达、超时或解析失败会得到 `{ label: '?' }`，
+慢模型保留控制权。把 `selector.enabled` 设为 `false` 则完全不花这次裁决：多候选步骤
 直接交回慢模型，收据里记 `selector-abstain`，`reason: "selector-disabled"`。
 
 桌面宿主不导出 `DSH_HOME`。`receiptsFile` 留空时，收据默认写入

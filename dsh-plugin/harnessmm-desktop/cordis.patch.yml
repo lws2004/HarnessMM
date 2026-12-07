@@ -31,8 +31,6 @@
           stateMaxChars: 1400
         selector:
           enabled: true
-          provider: ''
-          model: ''
         shellTools: []
         planSection: true
         receiptsFile: ''

@@ -23,7 +23,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import z from '@deepseek-ai/schemastery';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { decideGate, stateFromMessages } from './gate.mjs';
+import { decideChoice, decideGate, stateFromMessages } from './gate.mjs';
 import {
   BankContractError,
   LABELS,
@@ -55,10 +55,6 @@ const STATUS_EVENTS = new Map([
   ['dispatch-rejected', 'dispatch_rejections'],
 ]);
 const STATUS_COUNTERS = Object.fromEntries([...STATUS_EVENTS.values()].map(name => [name, 0]));
-// The selector is a memoryless re-read of a frozen plan, so it is the one place a
-// strong model is worth paying for: a flash-tier model tends to answer "?" instead
-// of picking the step the slow thinker already committed to.
-const DEFAULT_ROUTE = { provider: 'qwen-token-plan-cn', model: 'glm-5.3' };
 
 /** schemastery < 3.18.5 has no `.volatile()`; never call it unconditionally. */
 function live(field) {
@@ -111,13 +107,12 @@ export const Config = z.object({
   }).default({}),
   selector: z.object({
     enabled: live(z.boolean().default(true)),
-    provider: live(z.string().default('')),
-    model: live(z.string().default('')),
-    // A reasoning model spends tokens on hidden thinking before it can emit the
-    // single label, so the paper's one-token budget starves the answer. Keep a
-    // comfortable ceiling and rely on the selector prompt to emit one character.
+    // The selector rides the local typed-decide service, not a host model route:
+    // no provider/model to configure, and the HTTP budget matches the gate's.
+    // `maxTokens` is kept only as the admission bound controller.decide() charges
+    // for the selector; it no longer caps a real generation call.
     maxTokens: live(z.number().default(512)),
-    timeoutMs: live(z.number().default(20000)),
+    timeoutMs: live(z.number().default(2500)),
   }).default({}),
   shellTools: live(z.array(z.string()).default([])),
   planSection: live(z.boolean().default(true)),
@@ -826,152 +821,64 @@ function substitutionThinking(candidate) {
 }
 
 /* ------------------------------------------------------------------------- *
- * Selector — one forced token, host-owned route
+ * Selector — typed-decide `choice`, no host model round trip
  * ------------------------------------------------------------------------- */
 
-function selectorRoute(ctx, selectorConfig, options) {
-  const provider = field(selectorConfig, 'provider', '') || process.env.HARNESSMM_SELECTOR_PROVIDER || '';
-  const model = field(selectorConfig, 'model', '') || process.env.HARNESSMM_SELECTOR_MODEL || '';
-  if (provider && model) return { provider, model };
-  // Default to the route the boundary request itself rides. It is the one route
-  // this host has already proven answerable under the live profile, which matters
-  // because a thinking-only gateway refuses a request that carries no reasoning
-  // control at all — the selector would then die before it ever reads the receipt.
-  if (options?.provider && options?.model) return { provider: options.provider, model: options.model };
-  return DEFAULT_ROUTE;
-}
+// The selector prompt is the paper's one-character instruction, reworded as a
+// choice: pick one option from the list. `state` still carries the full frozen
+// payload, so the verdict reads exactly the same receipt the one-token selector
+// used to read. Kept derived from SELECTOR_SYSTEM so the two cannot drift.
+const CHOICE_INSTRUCTIONS = SELECTOR_SYSTEM
+  .replace(
+    'Output exactly one character: the candidate_id letter of the chosen candidate, or ? only when',
+    'Choose the option letter of the chosen candidate, or ? only when',
+  )
+  + '\nChoose exactly one option from the given options list. Output only that option letter.';
 
 /**
- * Ask the host's own model runtime for one label.
+ * Ask the local typed-decide service to pick one frozen candidate label.
  *
- * The request carries only what `dsh-llm`'s documented example carries (provider,
- * model, messages, a cap, and — on a thinking-only route — the boundary's own
- * reasoning level). It deliberately sends no `temperature` and no `purpose`: both
- * are optional, both are interpreted by provider adapters, and a route that rejects
- * either rejects the whole call — which threw away the substitution for a step the
- * gate had already admitted. Two shapes are tried so a route that refuses an output
- * cap still gets a chance to answer, and the terminal failure of the last attempt
- * is reported to the receipt.
+ * The host's model runtime is not involved at all: this is the same :10300
+ * service the runtime gate uses, so there is no reverse-delegation loop back
+ * into the session model and no host-provider route to configure. The optional
+ * fifth argument is a test seam (a fake `decide`); production always takes the
+ * default `decideChoice`. The old attempt ladder and usage aggregation are gone
+ * — one choice verdict yields one label, one probability and one usage record.
+ *
+ * @param {object} ctx          kept for call-site compatibility; unused now
+ * @param {object} selectorConfig  `timeoutMs` overrides the HTTP budget
+ * @param {object} payload      frozen decision payload (carries `candidates`)
+ * @param {object} options      kept for call-site compatibility; unused now
+ * @param {object} [deps]       test seam: `{ decide }`
  */
-export async function oneTokenSelection(ctx, selectorConfig, payload, options) {
-  const route = selectorRoute(ctx, selectorConfig, options);
-  if (!route) return { label: '?', usage: null, failure: { code: 'NO_ROUTE' } };
-  const llm = ctx.get('llm');
-  if (!llm || typeof llm.stream !== 'function') return { label: '?', usage: null, failure: { code: 'NO_LLM' } };
-  const maxTokens = clampInt(field(selectorConfig, 'maxTokens', 512), 1, 4096);
-  const timeoutMs = clampInt(field(selectorConfig, 'timeoutMs', 20000), 1000, 120000);
-  const messages = [
-    { role: 'system', content: [{ type: 'text', text: SELECTOR_SYSTEM_TEXT }] },
-    { role: 'user', content: [{ type: 'text', text: JSON.stringify(payload) }] },
-  ];
-  const reasoningEffort = await selectionReasoningEffort(llm, route, options);
-  const base = reasoningEffort ? { reasoningEffort } : {};
-  let last = { label: '?', usage: null, failure: { code: 'NO_ATTEMPT' } };
-  const attempts = [];
-  for (const shape of [{ maxTokens, ...base }, { maxTokens }]) {
-    last = await oneSelectionAttempt(llm, route, messages, shape, timeoutMs);
-    attempts.push({ ...last, request: shape });
-    // A completed answer — including a genuine `?` — ends the ladder. Only a
-    // failed call is retried in the more conservative shape.
-    if (!last.failure) break;
-  }
+export async function oneTokenSelection(ctx, selectorConfig, payload, options, deps = {}) {
+  void options;
+  const injected = typeof ctx?.get === 'function' ? ctx.get('decideChoice') : undefined;
+  const decide = deps.decide ?? injected ?? decideChoice;
+  const candidates = Array.isArray(payload?.candidates) ? payload.candidates : [];
+  const labels = [...new Set(
+    candidates.map(item => item?.candidate_id).filter(label => typeof label === 'string' && LABELS.includes(label)),
+  )];
+  const choiceOptions = labels.length ? [...labels, '?'] : ['?'];
+  const timeoutMs = clampInt(field(selectorConfig, 'timeoutMs', 2500), 100, 120000);
+  const result = await decide({
+    state: JSON.stringify(payload),
+    instructions: CHOICE_INSTRUCTIONS,
+    options: choiceOptions,
+    timeoutMs,
+  });
   return {
-    ...last,
-    attempts,
-    usage: aggregateSelectorUsage(attempts),
+    label: result?.label ?? '?',
+    probability: result?.probability ?? null,
+    usage: result?.usage ?? null,
+    via: result?.via ?? null,
+    cached: result?.cached ?? false,
+    cost: result?.cost ?? null,
+    raw: result?.raw ?? result?.label ?? null,
+    failure: result?.failure ?? null,
+    reason: result?.reason ?? null,
   };
 }
-
-function aggregateSelectorUsage(attempts) {
-  const statuses = attempts.map(attempt => attempt.usage?.status ?? 'UNKNOWN');
-  const status = statuses.includes('INVALID')
-    ? 'INVALID'
-    : statuses.includes('UNKNOWN')
-      ? 'UNKNOWN'
-      : 'KNOWN';
-  const fields = ['inputTokens', 'outputTokens', 'totalTokens'];
-  const knownSubtotal = Object.fromEntries(fields.map(fieldName => [
-    fieldName,
-    attempts.reduce((total, attempt) => (
-      Number.isSafeInteger(attempt.usage?.[fieldName])
-        ? total + attempt.usage[fieldName]
-        : total
-    ), 0),
-  ]));
-  return status === 'KNOWN'
-    ? { ...knownSubtotal, status }
-    : { inputTokens: null, outputTokens: null, totalTokens: null, status, knownSubtotal };
-}
-
-/**
- * The reasoning level a selector call must carry.
- *
- * A gateway that only serves thinking requests refuses a call that carries no
- * reasoning control at all (`400 ... "The value of the enable_thinking parameter
- * is restricted to True."`), which is exactly how the first live multi-candidate
- * step died before it read a single token of the receipt. The selector therefore
- * inherits the boundary request's own level — that request just succeeded, so the
- * level is valid for this route — and falls back to the model's greatest declared
- * effort when the boundary carried none.
- *
- * The selector dispatches plain `stream()` calls rather than a prepared one on
- * purpose: `prepareCall()` freezes a config that the later dispatch must match
- * exactly, and a mismatch is rejected before the adapter ever sees the request
- * ("prepared LLM call config changed before adapter dispatch").
- */
-async function selectionReasoningEffort(llm, route, options) {
-  const inherited = options?.reasoningEffort;
-  if (typeof inherited === 'string' && inherited.length > 0) return inherited;
-  if (typeof llm?.resolveModelInfo !== 'function') return null;
-  try {
-    const info = await llm.resolveModelInfo(route.provider, route.model);
-    const efforts = Array.isArray(info?.reasoning?.efforts) ? info.reasoning.efforts : [];
-    if (efforts.length === 0) return null;
-    return efforts[efforts.length - 1]?.id ?? null;
-  } catch {
-    return null;
-  }
-}
-
-async function oneSelectionAttempt(llm, route, messages, shape, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const chunks = [];
-  try {
-    for await (const chunk of llm.stream({
-      provider: route.provider,
-      model: route.model,
-      messages,
-      signal: controller.signal,
-      ...shape,
-    })) {
-      chunks.push(chunk);
-    }
-    const usage = usageAccounting(chunks);
-    const terminal = chunks.findLast(chunk => chunk.type === 'finish');
-    const kind = terminal?.reason?.kind;
-    if (terminal && (kind === 'error' || kind === 'aborted')) {
-      return { label: '?', usage, failure: terminal.reason.failure ?? { code: kind } };
-    }
-    const text = messageOf(chunks).content
-      .filter(part => part.type === 'text')
-      .map(part => part.text)
-      .join('')
-      .trim();
-    const label = [...text].find(character => LABELS.includes(character) || character === '?') ?? '?';
-    return { label, probability: null, usage, raw: text.slice(0, 32), failure: null };
-  } catch (error) {
-    return {
-      label: '?',
-      usage: usageAccounting(chunks),
-      failure: { code: 'THREW', message: String(error?.message ?? error) },
-    };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-const SELECTOR_SYSTEM_TEXT = SELECTOR_SYSTEM;
 
 /* ------------------------------------------------------------------------- *
  * Chunk / payload utilities

@@ -34,9 +34,9 @@ export interface GateConfig {
 
 export interface SelectorConfig {
   enabled?: MaybeLive<boolean>;
-  provider?: MaybeLive<string>;
-  model?: MaybeLive<string>;
+  /** Admission bound only; no longer caps a real generation call. */
   maxTokens?: MaybeLive<number>;
+  /** HTTP budget for the local typed-decide verdict. */
   timeoutMs?: MaybeLive<number>;
 }
 

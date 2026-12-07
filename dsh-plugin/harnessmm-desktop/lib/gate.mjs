@@ -94,6 +94,79 @@ export async function decideGate({ state, threshold = 0.62, timeoutMs = 2500, en
   }
 }
 
+/**
+ * Ask the typed-decide `choice` primitive to pick one option label.
+ *
+ * This replaces the paper's one-token selector: the candidate letters become
+ * `options`, the selector prompt becomes `instructions`, and the frozen payload
+ * becomes `state`. It rides the same local :10300 service as the runtime gate,
+ * so the plugin no longer needs the host's model runtime (and no reverse-
+ * delegation loop back into the session model). Like the gate it is fail-closed:
+ * any error, timeout or unparseable answer returns `{ label: '?' }`, which makes
+ * the caller hand the turn back to the slow actor instead of committing a wrong
+ * frozen step.
+ *
+ * @param {object} args
+ * @param {string} args.state           compact frozen payload text
+ * @param {string} args.instructions    selector prompt, choice-flavoured
+ * @param {string[]} args.options       candidate labels plus '?'
+ * @param {number} args.timeoutMs       HTTP budget
+ * @param {string} args.endpoint        override for tests
+ * @param {string} args.key             override for tests
+ * @returns {Promise<{label:string, probability:number|null, usage:object, via:string, cached:boolean, cost:number|null, failure:object|null, reason?:string, latencyMs:number}>}
+ */
+export async function decideChoice({ state, instructions, options, timeoutMs = 2500, endpoint = DEFAULT_ENDPOINT, key } = {}) {
+  const started = Date.now();
+  const bearer = key ?? masterKey();
+  if (!bearer) return choiceClosed('no-master-key', started);
+  if (!Array.isArray(options) || options.length === 0) return choiceClosed('no-options', started);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bearer}` },
+      body: JSON.stringify({ state, questions: { q0: { type: 'choice', instructions, options } } }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return choiceClosed(`http-${res.status}`, started);
+    const env = await res.json();
+    const ans = env?.answers?.q0;
+    const label = typeof ans?.choice === 'string' ? ans.choice : ans?.value;
+    if (typeof label !== 'string' || !options.includes(label)) return choiceClosed('unparseable-answer', started);
+    const probs = ans?.probabilities;
+    const probability = probs && typeof probs === 'object' && Number.isFinite(probs[label]) ? probs[label] : null;
+    const meta = parseMeta(res.headers.get('x-decide-meta'));
+    const usageRaw = env?.usage ?? {};
+    const inputTokens = Number.isSafeInteger(usageRaw.input_tokens) ? usageRaw.input_tokens : 0;
+    const outputTokens = Number.isSafeInteger(usageRaw.output_tokens) ? usageRaw.output_tokens : 0;
+    return {
+      label,
+      probability,
+      usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, status: 'KNOWN' },
+      via: meta.via ?? env?.model ?? 'systemone',
+      cached: meta.cached === true,
+      cost: meta.costs?.q0 ?? null,
+      raw: label,
+      failure: null,
+      latencyMs: Date.now() - started,
+    };
+  } catch (error) {
+    return choiceClosed(`error:${String(error?.message ?? error).slice(0, 80)}`, started);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function choiceClosed(reason, started) {
+  return {
+    label: '?', probability: null,
+    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, status: 'KNOWN' },
+    via: 'fail-closed', cached: false, cost: null, raw: null,
+    failure: { code: reason }, reason, latencyMs: Date.now() - started,
+  };
+}
+
 function closed(reason, threshold, started) {
   return {
     active: false, probability: 0, margin: 0 - threshold, via: 'fail-closed',

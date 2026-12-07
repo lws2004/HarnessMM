@@ -29,27 +29,28 @@ const CAND = {
 };
 
 /** Build a minimal cordis-like context and return the registered handlers. */
-function fakeHost(config, selectorStream = stubSelector('A')) {
+function fakeHost(config, decideChoice = stubDecide('A')) {
   const handlers = new Map();
   const sections = [];
   const tools = new Map();
   const ctx = {
     tools: { schemas: () => TOOLS, register: tool => tools.set(tool.name, tool) },
     systemPrompt: { section: entry => sections.push(entry) },
-    // The selector answers a single label; the deterministic path never asks it.
-    get: service => (service === 'llm' ? { stream: selectorStream } : undefined),
+    // The selector now rides the local typed-decide service via a ctx-injected
+    // `decideChoice`; no host model runtime (`llm`) is involved at all.
+    get: service => (service === 'decideChoice' ? decideChoice : undefined),
     on: (name, handler) => handlers.set(name, handler),
   };
   const api = apply(ctx, config);
   return { ctx, handlers, sections, tools, api };
 }
 
-function stubSelector(label) {
-  return () => (async function* () {
-    yield { type: 'text-delta', index: 0, delta: label };
-    yield { type: 'usage', usage: { inputTokens: 8, outputTokens: 1, totalTokens: 9 } };
-    yield { type: 'finish', reason: { kind: 'stop' } };
-  })();
+/** A decision-layer verdict: one label + the metered usage the selector expects. */
+function stubDecide(label, usage = { inputTokens: 40, outputTokens: 1, totalTokens: 41, status: 'KNOWN' }) {
+  return async () => ({
+    label, probability: 0.97, usage, via: 'jev-1.14.0', cached: false, cost: 0.001,
+    raw: label, failure: null, reason: null,
+  });
 }
 
 function config(enabled, receiptsFile, selector = { enabled: true }, policy = {}) {
@@ -650,15 +651,10 @@ test('a two-candidate step asks the selector and runs the letter it answered', a
   const receipts = join(dir, 'r.jsonl');
   const candidates = [CAND, OTHER];
   let selectorCalls = 0;
-  const host = fakeHost(config(true, receipts), () => {
+  const host = fakeHost(config(true, receipts), async (...args) => {
     selectorCalls += 1;
-    return (async function* () {
-      yield { type: 'block-start', index: 0, blockType: 'text' };
-      yield { type: 'text-delta', index: 0, text: 'B' };
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'B' } };
-      yield { type: 'usage', usage: { inputTokens: 40, outputTokens: 1, totalTokens: 41 } };
-      yield { type: 'finish', reason: { kind: 'stop' } };
-    })();
+    const result = await stubDecide('B')(...args);
+    return result;
   });
   const stream = host.handlers.get('llm/stream');
 
@@ -693,16 +689,20 @@ test('a two-candidate step asks the selector and runs the letter it answered', a
   assert.equal(issuedEntry.control_usage.totalTokens, 41);
 });
 
-test('a failed selector call is recorded and the slow actor keeps control', async () => {
+test('a failed selector verdict is recorded and the slow actor keeps control', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'harnessmm-'));
   const receipts = join(dir, 'r.jsonl');
   const candidates = [CAND, OTHER];
   let selectorCalls = 0;
-  const host = fakeHost(config(true, receipts), () => {
+  // The decision layer is fail-closed: a dead endpoint yields `{ label: '?' }`
+  // with a failure reason, and the slow actor keeps control. No retry ladder.
+  const host = fakeHost(config(true, receipts), async () => {
     selectorCalls += 1;
-    return (async function* () {
-      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'BAD_REQUEST', message: 'unsupported temperature' } } };
-    })();
+    return {
+      label: '?', probability: null, usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, status: 'KNOWN' },
+      via: 'fail-closed', cached: false, cost: null, raw: null,
+      failure: { code: 'ECONNREFUSED' }, reason: 'ECONNREFUSED',
+    };
   });
   const stream = host.handlers.get('llm/stream');
 
@@ -721,52 +721,37 @@ test('a failed selector call is recorded and the slow actor keeps control', asyn
   ));
 
   assert.equal(slowCalled, true, 'a selector that cannot answer must hand the turn back');
-  assert.equal(selectorCalls, 2, 'the conservative request shape is tried once more');
+  assert.equal(selectorCalls, 1, 'a single fail-closed verdict, no retry ladder');
   const abstain = readsReceipts(receipts).find(entry => entry.type === 'selector-abstain');
   assert.equal(abstain.reason, 'selector-error');
-  assert.equal(abstain.failure.code, 'BAD_REQUEST');
-  assert.equal(abstain.failure.message, 'unsupported temperature');
+  assert.equal(abstain.failure.code, 'ECONNREFUSED');
 });
 
-test('the selector reuses the boundary route and inherits its reasoning level', async () => {
-  // Regression: the shipped selector route answered `400 ... "The value of the
-  // enable_thinking parameter is restricted to True."` — a thinking-only gateway
-  // refuses a call that carries no reasoning control at all. The selector now
-  // rides the route the boundary request itself proves answerable and reuses the
-  // level that request just used.
+test('the selector passes candidate labels + frozen state to the decision layer', async () => {
+  // The selector no longer touches the host's model runtime at all: no provider,
+  // no model, no reasoning level — just a typed-decide `choice` over the candidate
+  // letters (plus '?') with the frozen payload as `state`.
   const dir = mkdtempSync(join(tmpdir(), 'harnessmm-'));
   const receipts = join(dir, 'r.jsonl');
   const candidates = [CAND, OTHER];
   const asked = [];
-  const host = fakeHost(config(true, receipts), options => {
-    asked.push(options);
-    return (async function* () {
-      yield { type: 'block-start', index: 0, blockType: 'text' };
-      yield { type: 'text-delta', index: 0, text: 'A' };
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'A' } };
-      yield { type: 'finish', reason: { kind: 'stop' } };
-    })();
+  const host = fakeHost(config(true, receipts), async (args) => {
+    asked.push(args);
+    return stubDecide('A')(args);
   });
   const stream = host.handlers.get('llm/stream');
 
-  const boundary = {
-    sessionId: SESSION,
-    provider: 'qwen-token-plan-cn',
-    model: 'deepseek-v4.1-flash',
-    reasoningEffort: 'max',
-    tools: TOOLS,
-  };
+  const boundary = { sessionId: SESSION, tools: TOOLS };
   await collect(stream({ ...boundary, messages: [{ role: 'user', content: [{ type: 'text', text: 'run the tests' }] }] }, slowWithPlan(candidates)));
   const issued = await collect(stream({ ...boundary, messages: projectedMessages(candidates) }, () => (async function* () {
     yield { type: 'finish', reason: { kind: 'stop' } };
   })()));
 
   assert.equal(asked.length, 1, 'one neighbour is exactly one selector call');
-  assert.equal(asked[0].provider, 'qwen-token-plan-cn', 'the selector rides the boundary route');
-  assert.equal(asked[0].model, 'deepseek-v4.1-flash');
-  assert.equal(asked[0].reasoningEffort, 'max', 'a thinking-only route must receive a reasoning control');
-  assert.equal(asked[0].maxTokens, 512);
-  assert.equal(asked[0].messages[0].role, 'system');
+  assert.deepEqual(asked[0].options, ['A', 'B', '?'], 'candidate letters + abstain become choice options');
+  assert.ok(asked[0].instructions.includes('Choose the option letter'), 'choice-flavoured selector prompt');
+  assert.ok(asked[0].state.includes('"candidates"'), 'frozen payload is the verdict state');
+  assert.equal(asked[0].timeoutMs, 2500, 'selector uses the decision-layer budget');
 
   const call = issued.find(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call').block;
   assert.equal(call.arguments, JSON.stringify(CAND.arguments));
@@ -777,11 +762,9 @@ test('a disabled selector hands a multi-candidate step back to the slow actor', 
   const receipts = join(dir, 'r.jsonl');
   const candidates = [CAND, OTHER];
   let selectorCalls = 0;
-  const host = fakeHost(config(true, receipts, { enabled: false }), () => {
+  const host = fakeHost(config(true, receipts, { enabled: false }), async () => {
     selectorCalls += 1;
-    return (async function* () {
-      yield { type: 'finish', reason: { kind: 'stop' } };
-    })();
+    return stubDecide('A')();
   });
   const stream = host.handlers.get('llm/stream');
 
@@ -805,55 +788,48 @@ test('a disabled selector hands a multi-candidate step back to the slow actor', 
   assert.equal(abstain.reason, 'selector-disabled');
 });
 
-test('selector retries retain every metered attempt and always cap output', async () => {
-  const requested = [];
+test('oneTokenSelection returns the decision-layer label, probability and usage', async () => {
   let calls = 0;
-  const llm = {
-    stream: async function* request(shape) {
-      requested.push(shape);
-      calls += 1;
-      if (calls === 1) {
-        yield { type: 'usage', usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } };
-        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'metered' } } };
-        return;
-      }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'A' } };
-      yield { type: 'usage', usage: { inputTokens: 7, outputTokens: 4, totalTokens: 11 } };
-      yield { type: 'finish', reason: { kind: 'stop' } };
-    },
+  const decide = async (args) => {
+    calls += 1;
+    assert.deepEqual(args.options, ['A', '?']);
+    assert.equal(typeof args.state, 'string');
+    return {
+      label: 'A', probability: 0.98, usage: { inputTokens: 7, outputTokens: 4, totalTokens: 11, status: 'KNOWN' },
+      via: 'jev-1.14.0', cached: false, cost: 0.001, raw: 'A', failure: null, reason: null,
+    };
   };
-  const ctx = { get: service => (service === 'llm' ? llm : undefined) };
+  const ctx = { get: service => (service === 'decideChoice' ? decide : undefined) };
   const result = await oneTokenSelection(
     ctx,
-    { maxTokens: 512, timeoutMs: 1000 },
+    { timeoutMs: 1000 },
     { objective: ['task'], candidates: [CAND] },
-    { provider: 'synthetic', model: 'selector' },
+    {},
   );
   assert.equal(result.label, 'A');
-  assert.equal(result.usage.totalTokens, 18);
+  assert.equal(result.probability, 0.98);
+  assert.equal(result.usage.totalTokens, 11);
   assert.equal(result.usage.status, 'KNOWN');
-  assert.equal(requested.length, 2);
-  assert.ok(requested.every(shape => shape.maxTokens === 512));
+  assert.equal(calls, 1, 'one verdict, no ladder');
 });
 
-test('a selector stream that throws after usage retains that billable attempt', async () => {
-  const llm = {
-    stream: async function* request() {
-      yield { type: 'usage', usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } };
-      throw new Error('stream failed after usage');
-    },
-  };
-  const ctx = { get: service => (service === 'llm' ? llm : undefined) };
+test('a fail-closed decision-layer verdict hands control back with ?', async () => {
+  const decide = async () => ({
+    label: '?', probability: null, usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, status: 'KNOWN' },
+    via: 'fail-closed', cached: false, cost: null, raw: null,
+    failure: { code: 'timeout' }, reason: 'timeout',
+  });
+  const ctx = { get: service => (service === 'decideChoice' ? decide : undefined) };
   const result = await oneTokenSelection(
     ctx,
-    { maxTokens: 512, timeoutMs: 1000 },
+    { timeoutMs: 1000 },
     { objective: ['task'], candidates: [CAND] },
-    { provider: 'synthetic', model: 'selector' },
+    {},
   );
   assert.equal(result.label, '?');
-  assert.equal(result.usage.totalTokens, 14);
+  assert.equal(result.failure.code, 'timeout');
   assert.equal(result.usage.status, 'KNOWN');
-  assert.equal(result.attempts.every(attempt => attempt.usage.status === 'KNOWN'), true);
+  assert.equal(result.probability, null);
 });
 
 async function collect(iterable) {

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HarnessMM selector 判定层改造对照报告</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: -apple-system, "PingFang SC", system-ui, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; line-height: 1.65; }
+  h1 { font-size: 24px; }
+  h2 { font-size: 18px; margin-top: 32px; border-bottom: 1px solid #8884; padding-bottom: 6px; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14px; }
+  th, td { border: 1px solid #8886; padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #4a90d214; }
+  code, pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px; }
+  pre { background: #8882; padding: 12px; border-radius: 6px; overflow-x: auto; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; }
+  .ok { background: #2a9d5b22; color: #1a7a44; }
+  .warn { background: #d98c0022; color: #a86a00; }
+  .note { border-left: 3px solid #4a90d2; padding: 4px 12px; margin: 12px 0; background: #4a90d20a; }
+  footer { margin-top: 40px; font-size: 12px; color: #888; }
+</style>
+</head>
+<body>
+<h1>HarnessMM selector：从宿主模型 one-token 改为本地判定层 Choice</h1>
+<p>改造时间 2026-12-08。目标：按用户授权「彻底去掉回环」——selector 不再调用宿主模型运行时（<code>llm.stream</code>），改走与运行时门控同一个本地 typed-decide 服务（<code>:10300/v1/systemone</code>）的 <code>choice</code> 原语，消除「插件 → 会话模型 → 插件」的反向委派。</p>
+
+<h2>一、改造前 → 改造后</h2>
+<table>
+<tr><th>维度</th><th>改造前</th><th>改造后</th></tr>
+<tr><td> selector 实现</td><td><code>oneTokenSelection</code> 经 <code>ctx.get('llm').stream()</code> 两次 ladder（带/不带 reasoning effort），最多 2 次模型调用</td><td>单次 <code>decideChoice()</code> POST 本地判定层，无 ladder</td></tr>
+<tr><td> 候选表达</td><td>system 提示词 + 冻结 payload 拼成 messages，模型自由生成后 Regex 抽 A–P/? </td><td>候选字母成为 <code>options: ['A','B','?']</code>，冻结 payload 成为 <code>state</code>，提示词成为 <code>instructions</code></td></tr>
+<tr><td> 配置面</td><td><code>selector.provider</code> / <code>model</code> / <code>maxTokens</code> / <code>timeoutMs:20000</code></td><td>仅 <code>enabled</code> / <code>maxTokens</code>（准入计价）/ <code>timeoutMs:2500</code>；provider/model 已删</td></tr>
+<tr><td> 失败处理</td><td>两次尝试都失败才 <code>selector-abstain / selector-error</code>，usage 累加每次尝试</td><td>fail-closed：一次裁决，任何失败返回 <code>{label:'?', failure}</code>，交回慢模型</td></tr>
+<tr><td> 置信度</td><td>无（模型只给一个字符）</td><td>判定层返回 <code>probability</code>（如 1.0）与 <code>cost</code>，可后续做置信门控</td></tr>
+<tr><td> 回环</td><td>插件调宿主模型 = 会话模型的一次子调用，形成反向委派</td><td>完全不碰宿主模型运行时，无回环</td></tr>
+</table>
+
+<h2>二、关键代码落点</h2>
+<ul>
+<li><code>lib/gate.mjs</code> 新增 <code>decideChoice({state, instructions, options, timeoutMs, endpoint, key})</code>，与 <code>decideGate</code> 共用 <code>masterKey()</code> / <code>:10300</code> 端点 / fail-closed 模式；返回 <code>{label, probability, usage, via, cached, cost, failure, latencyMs}</code>。</li>
+<li><code>lib/index.js</code>：<code>CHOICE_INSTRUCTIONS</code> 由 <code>SELECTOR_SYSTEM</code> 派生（避免两处漂移）；<code>oneTokenSelection</code> 改为单次判定层调用，保留第 5 参数 <code>deps.decide</code> 与 <code>ctx.get('decideChoice')</code> 两个测试注入点，生产默认走真判定层。</li>
+<li>删除 <code>selectionReasoningEffort</code> / <code>oneSelectionAttempt</code> / <code>SELECTOR_SYSTEM_TEXT</code> / <code>DEFAULT_ROUTE</code> 四个已无调用方的函数/常量。</li>
+<li>同步 <code>Config</code> schema、<code>types/index.d.ts</code>、<code>locale/{en,zh}.json</code>、<code>cordis.patch.yml</code>、两份 README，移除 provider/model 坏配置面。</li>
+</ul>
+
+<h2>三、验证证据</h2>
+<table>
+<tr><th>检查</th><th>结果</th></tr>
+<tr><td>插件全套单测 <code>npm test</code></td><td><span class="tag ok">60/60 通过</span>（含 4 条 selector 测试重写为判定层语义）</td></tr>
+<tr><td>真实判定层端点 <code>decideChoice()</code></td><td><span class="tag ok">生产路径可用</span>：返回 <code>label:"A"</code>、<code>probability:1</code>、usage 387/40/427、cost 0.000016、via typesafe、462ms</td></tr>
+<tr><td>两候选端到端（选 B）</td><td><span class="tag ok">通过</span>：verdict B → 执行 OTHER.arguments，control_usage 41 tokens 入收据</td></tr>
+<tr><td>fail-closed（端点不可达）</td><td><span class="tag ok">通过</span>：<code>{label:'?'}</code> → 慢模型保留控制权，收据记 <code>selector-error / ECONNREFUSED</code></td></tr>
+<tr><td>判定层调用形态</td><td><span class="tag ok">通过</span>：<code>options=['A','B','?']</code>、state 含 candidates、instructions 为 choice 提示词、timeoutMs=2500</td></tr>
+</table>
+
+<h2>四、基线对照（会话模型语义）</h2>
+<p>改造前用当前会话模型读冻结 payload 自判作为基线，判定层 Choice 3/3 一致：</p>
+<table>
+<tr><th>样本</th><th>eligible</th><th>会话模型</th><th>判定层 Choice</th></tr>
+<tr><td>1</td><td>A（stdout 无 MAGIC）</td><td>A</td><td>A</td></tr>
+<tr><td>2</td><td>B（A guard exit_code=1 不满足）</td><td>B</td><td>B</td></tr>
+<tr><td>3</td><td>A,B（两 exit_code=0）</td><td>A</td><td>A</td></tr>
+<tr><td>4</td><td>无（guard 全不满足）</td><td>slow 不进 selector</td><td>deterministicAdmission 判 slow</td></tr>
+</table>
+<p>判定层冷 22ms、缓存命中 1–2ms，额外返回 probability/margin 可做置信门控；48KB state 实测 HTTP 200（350ms），大 payload 无障碍。</p>
+
+<h2>五、当前状态与部署条件</h2>
+<div class="note">
+纠偏确认：<code>dsh-harnessmm</code> 经 <code>~/.dsh/profiles/web/package.json</code> 的 <code>dsh.profile.bundles</code> 接入现役 web profile，<code>dsh plugin --profile web list</code> 显示 link 到 <code>/Users/lanws/workspace/HarnessMM/dsh-plugin/harnessmm-desktop</code>——即本次改的源码目录。<strong>改源码即改现役，需重启 web 才生效。</strong>本次改造已完成、测试通过，但尚未重启、未 push。
+</div>
+<ul>
+<li>不可逆操作（重启 web 会中断当前会话）执行前须过 typed-decide 门控。</li>
+<li>重启后须验证：selector 走判定层、无 <code>llm.stream</code> 调用、现有 plan/gate 功能正常。</li>
+</ul>
+
+<footer>本报告自包含、离线可读。生成于 2026-12-08，源码位于 dsh-plugin/harnessmm-desktop。</footer>
+</body>
+</html>
