@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { apply, Config } from '../lib/index.js';
@@ -111,6 +111,13 @@ test('gate flips ON mid-session, injects once, then stops judging (no empty tax)
 
     assert.equal(stub.calls.length, 3, 'judging stops after the flip — no inert per-turn tax');
     assert.ok(stub.calls.every(c => String(c.url).includes('10300')), 'verdicts hit the typed-decide endpoint');
+
+    // Gate records persist the exact state the verdict saw, so false negatives
+    // can be audited later. The last verdict is the one that flipped ON.
+    const recs = readFileSync(join(dir, 'r.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(o => o.type === 'gate');
+    assert.equal(recs.length, 3, 'one gate record per verdict');
+    assert.ok(recs.every(r => typeof r.state === 'string' && r.state.length > 0), 'every gate record carries the state it judged');
+    assert.ok(recs.at(-1).state.includes('lint all 20 files'), 'flip-triggering state is persisted verbatim');
   } finally {
     stub.restore();
   }

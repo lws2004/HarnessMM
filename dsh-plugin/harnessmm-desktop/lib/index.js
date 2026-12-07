@@ -382,7 +382,7 @@ export function apply(ctx, config = {}) {
       if (store.gateEverActive === true) return decision;
       const state = stateFromMessages(decision.messages, { maxChars: gate.stateMaxChars });
       const verdict = await decideGate({ state, threshold: gate.threshold, timeoutMs: gate.timeoutMs, endpoint: gate.endpoint, key: gate.key });
-      record({ type: 'gate', session_id: String(sessionId), active: verdict.active, probability: verdict.probability, via: verdict.via, reason: verdict.reason ?? null });
+      record({ type: 'gate', session_id: String(sessionId), active: verdict.active, probability: verdict.probability, via: verdict.via, reason: verdict.reason ?? null, state });
       if (!verdict.active) return decision;
       store.gateEverActive = true;
       if (read(config?.planSection, true) === false) return decision;
