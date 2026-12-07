@@ -119,9 +119,17 @@ export function stateFromMessages(messages, { maxChars = 1400, maxTail = 6 } = {
     const role = message?.role;
     const text = textOf(message?.content);
     if (!text) continue;
-    // Skip our own dialect notice: once injected it would dominate the state
-    // and keep the gate stuck active. The gate must re-read the *task* each turn.
-    if (message?.source?.kind === 'plan-mode') continue;
+    // Only real user input is task intent. Every injected producer message
+    // (schedule reminders, restart notices, agent-instructions, skill-catalog,
+    // time-context, openviking context, our own plan-mode dialect, ...) arrives
+    // as role=user too, but carries a source.kind other than 'user'. Feeding
+    // those to the gate pollutes the verdict — a schedule reminder describing
+    // multi-step tool calls once scored 0.45 against a 0.5 threshold, and a
+    // sticky false flip would tax the whole session. Whitelist real input:
+    // messages with no source stay eligible (backward compat with callers that
+    // strip provenance), but any source must be kind 'user'.
+    const source = message?.source;
+    if (source && source.kind !== 'user') continue;
     if (role === 'user' && userSeen < 2) {
       lines.push(`USER: ${text}`);
       userSeen++;

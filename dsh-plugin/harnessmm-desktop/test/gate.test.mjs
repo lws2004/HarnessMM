@@ -45,6 +45,34 @@ test('stateFromMessages skips plan-mode dialect notices', () => {
   assert.ok(!state.includes('CHISEL_PLAN'));
 });
 
+test('stateFromMessages skips all injected producer messages, keeps only real user input', () => {
+  const injectedSpecs = [
+    ['schedule', '[SCHEDULE REMINDER] this text must not reach the gate'],
+    ['plugin:dsh-restart', '（系统已重启完成）server restarted, continue previous work'],
+    ['time-context', 'Time sampled while preparing turn 4'],
+    ['agent-instructions', '<system-reminder> workspace discipline text </system-reminder>'],
+    ['plugin:openviking-memory', '<openviking-context> recalled memory </openviking-context>'],
+    ['skill-catalog', '<system-reminder> available skills </system-reminder>'],
+  ];
+  const injected = injectedSpecs.map(([kind, text]) => ({
+    role: 'user',
+    source: { kind },
+    content: [{ type: 'text', text }],
+  }));
+  // Real user input sits among the injected ones; only it may be judged.
+  const real = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'lint all 20 files one by one' }] };
+  const state = stateFromMessages([...injected, real]);
+  assert.ok(state.includes('lint all 20 files'), 'real user input kept');
+  for (const [kind, text] of injectedSpecs) {
+    assert.ok(!state.includes(text.slice(0, 30)), `injected kind "${kind}" filtered out`);
+  }
+});
+
+test('stateFromMessages keeps source-less user messages (backward compat)', () => {
+  const state = stateFromMessages([u('print hello')]);
+  assert.ok(state.includes('print hello'), 'callers that strip provenance still work');
+});
+
 test('decideGate is fail-closed with an unreachable endpoint', async () => {
   const verdict = await decideGate({ state: COMPLEX, endpoint: 'http://127.0.0.1:1/v1/systemone', timeoutMs: 600 });
   assert.equal(verdict.active, false);
