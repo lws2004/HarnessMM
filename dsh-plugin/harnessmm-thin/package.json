@@ -1,0 +1,77 @@
+{
+  "name": "dsh-harnessmm",
+  "version": "0.1.0-dsh030",
+  "description": "HarnessMM for the DeepSeek Harness desktop app — guarded decision reuse over the native tool surface: CHISEL action banks authored once, receipt-local guards, and certified native substitution of the slow reasoning callback.",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "lib",
+    "locale",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh-CN.md",
+    "icon.svg"
+  ],
+  "keywords": [
+    "deepseek-harness",
+    "cordis",
+    "harnessmm",
+    "action-graph",
+    "decision-reuse"
+  ],
+  "homepage": "https://github.com/lws2004/HarnessMM/tree/main/dsh-plugin/harnessmm-desktop",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lws2004/HarnessMM.git",
+    "directory": "dsh-plugin/harnessmm-desktop"
+  },
+  "author": "lws2004",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "meta": {
+    "title": "HarnessMM",
+    "description": "Guarded decision reuse over native tool calls, with a runtime gate that only pays the action-graph dialect tax on tasks that need it."
+  },
+  "engines": {
+    "node": ">=20 || >=0.3.0-alpha.1 <0.4.0-0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.4",
+    "@deepseek-ai/dsh-llm": "^0.1.0-rc.6 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.2 || >=0.3.0-alpha.1 <0.4.0-0",
+    "@deepseek-ai/schemastery": "^3.18.4"
+  },
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.2.1-rc.5"
+    },
+    "category": "tools",
+    "displayName": "HarnessMM",
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "compatibility": {
+      "dsh": "^0.2.1-rc.5 || ^0.2.2-alpha.2",
+      "dshReleases": {
+        "0.2.1-rc.5": "compatible",
+        "0.2.2-alpha.2": "compatible"
+      },
+      "profiles": [
+        "headless",
+        "web",
+        "desktop"
+      ]
+    }
+  }
+}
