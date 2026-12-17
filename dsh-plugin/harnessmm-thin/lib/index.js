@@ -18,7 +18,7 @@
  * so the loop logs its result, renders its card, and bills its usage itself.
  */
 
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import z from '@deepseek-ai/schemastery';
@@ -301,13 +301,52 @@ export function apply(ctx, config = {}) {
   const sessions = new Map();
   const STORE_LIMIT = 64;
 
+  /**
+   * The sticky "gate already flipped" flag is the one per-session value that
+   * must outlive the Map. A plugin reload (HMR) rebuilds every module-level
+   * binding, `STORE_LIMIT` eviction drops the oldest key, and a host restart
+   * empties the process; each of those would resurrect the per-turn verdict
+   * tax for a session that already paid it. The receipts file is the durable
+   * source — a flip writes `active: true` there — so the set is replayed at
+   * mount and updated on every flip.
+   */
+  const replayActiveSessions = () => {
+    const replayed = new Set();
+    try {
+      const text = readFileSync(receiptsPath(), 'utf8');
+      for (const line of text.split('\n')) {
+        // Canonical receipt lines carry no space after the colon, so this
+        // prefilter only lets through boolean flags written by record().
+        if (!line.includes('"active":true')) continue;
+        try {
+          const entry = JSON.parse(line);
+          if (entry?.type === 'gate' && entry.active === true && entry.session_id) replayed.add(String(entry.session_id));
+        } catch {
+          // A torn line must not abort the replay.
+        }
+      }
+    } catch {
+      // No receipts file yet: nothing has ever flipped.
+    }
+    return replayed;
+  };
+  const everActive = replayActiveSessions();
+
   const storeFor = (sessionId) => {
     const key = String(sessionId ?? 'session');
     let store = sessions.get(key);
-    if (!store) {
-      store = { turn: null, counters: { ...STATUS_COUNTERS } };
-      sessions.set(key, store);
-      while (sessions.size > STORE_LIMIT) sessions.delete(sessions.keys().next().value);
+    if (store) {
+      if (store.gateEverActive !== true && everActive.has(key)) store.gateEverActive = true;
+      return store;
+    }
+    store = { turn: null, counters: { ...STATUS_COUNTERS }, gateEverActive: everActive.has(key) };
+    sessions.set(key, store);
+    while (sessions.size > STORE_LIMIT) {
+      // Evict an unflipped session only: dropping a flipped one would let
+      // the verdict loop start charging that session again.
+      const victim = [...sessions.keys()].find(candidate => candidate !== key && sessions.get(candidate)?.gateEverActive !== true);
+      if (victim === undefined) break;
+      sessions.delete(victim);
     }
     return store;
   };
@@ -380,6 +419,7 @@ export function apply(ctx, config = {}) {
       record({ type: 'gate', session_id: String(sessionId), active: verdict.active, probability: verdict.probability, via: verdict.via, reason: verdict.reason ?? null, state });
       if (!verdict.active) return decision;
       store.gateEverActive = true;
+      everActive.add(String(sessionId));
       if (read(config?.planSection, true) === false) return decision;
       // Borrow the registered plan-mode notice source: the host folds it in
       // history projection, so the dialect appears once, at activation, and
